@@ -3,6 +3,7 @@
 // call() then runs a nested Jit::Run (re-entrant in our dynarmic fork) on a stack frame 128 bytes below the guest's
 // current SP and restores the full guest state afterwards.
 #include <dlfcn.h>
+#include <cerrno>
 #include <exception>
 #include <new>
 #include <sys/personality.h>
@@ -31,6 +32,9 @@
 #include <asm/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#if defined(SYS_openat2) && __has_include(<linux/openat2.h>)
+#include <linux/openat2.h>
+#endif
 
 namespace a64 {
 extern bool g_step;
@@ -41,6 +45,28 @@ static Dynarmic::ExclusiveMonitor *monitor() {
 }
 static std::atomic<size_t> g_next_cpu{0};
 static std::atomic<int> g_live_threads{0};  // GuestThreads alive (profiling)
+
+#if defined(SYS_openat2) && __has_include(<linux/openat2.h>)
+static long linux_openat2_host_path(const u64 *x) {
+    struct open_how how;
+    memcpy(&how, (const void *)x[2], sizeof(how));
+    long result = syscall(SYS_openat2, (int)x[0], (const char *)x[1], &how, sizeof(how));
+    if (result != -1)
+        return result;
+    const int initial_errno = errno;
+    if (initial_errno != ENOENT || !(how.resolve & RESOLVE_IN_ROOT) || !x[1] || ((const char *)x[1])[0] != '/')
+        return result;
+
+    struct stat st;
+    if (syscall(SYS_newfstatat, AT_FDCWD, (const char *)x[1], &st, AT_SYMLINK_NOFOLLOW) != 0)
+        return result;
+
+    // x86sim passes host absolute paths through the Linux syscall escape while retaining Darling's prefix root as dirfd.
+    // On a separate host mount, RESOLVE_IN_ROOT can reject a path whose host metadata lookup succeeds.
+    how.resolve &= ~RESOLVE_IN_ROOT;
+    return syscall(SYS_openat2, AT_FDCWD, (const char *)x[1], &how, sizeof(how));
+}
+#endif
 // Perf 1: initial-exec (GuestThread::self() runs on every native call; 8 bytes of glibc's static TLS surplus)
 static thread_local GuestThread *t_self __attribute__((tls_model("initial-exec")));
 static thread_local struct Owner { GuestThread *t = nullptr; ~Owner() { delete t; } } t_owner;
@@ -1293,6 +1319,12 @@ void GuestThread::CallSVC(uint32_t swi) {
         return;
     }
     if (swi == kLinuxSvc) {  // our in-simulator code's escape to a Linux syscall (x8 = x86_64 number, x0-x5 args)
+#if defined(SYS_openat2) && __has_include(<linux/openat2.h>)
+        if ((long)x(8) == SYS_openat2) {
+            const u64 args[] = {x(0), x(1), x(2), x(3), x(4), x(5)};
+            set_x(0, (u64)linux_openat2_host_path(args));
+        } else
+#endif
         set_x(0, (u64)syscall((long)x(8), x(0), x(1), x(2), x(3), x(4), x(5)));
     } else {
     thunk_call:
