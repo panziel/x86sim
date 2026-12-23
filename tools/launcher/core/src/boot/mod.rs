@@ -1153,13 +1153,16 @@ impl Boot {
     /// os_log marker, then simhost with launchd_sim
     fn write_cmdfile(&self, root: &Path, dev: &Path, st: &Path, senv: &[String], fm_mac: &str) -> Result<PathBuf> {
         let mut pre = String::new();
-        // Mirror dev/macos.rs link_roots inside the booted container once Darling has mounted/initialized the root
-        // (safe across system, userns, and nonroot modes without touching Darling's /tmp, /var, /etc, /usr, ...):
-        // Swift Testing #filePath and XCTest host fixture paths under /srv, /mnt, /opt, /workspaces, etc. resolve
-        // natively through /Volumes/SystemRoot without rewriting debug/coverage paths via -file-prefix-map.
-        // Never symlink top-level /home -> /Volumes/SystemRoot/home: doing so breaks iOS InstallCoordination
-        // (IXErrorDomain code=2: Failed to create IXPlaceholder). Keep /home and /home/<user> as real directories
-        // and link only non-hidden workspace subdirectories under host $HOME (skipping dotfiles, caches, and loops).
+        // Create guest-side host root links once Darling has mounted/initialized the root (safe across system, userns,
+        // and nonroot modes without touching Darling's /tmp, /var, /etc, /usr, ...): Swift Testing #filePath and XCTest
+        // host fixture paths under /srv, /mnt, /opt, /workspaces, etc. resolve natively through /Volumes/SystemRoot
+        // without rewriting debug/coverage paths via -file-prefix-map.
+        // Unlike dev/macos.rs::link_roots, iOS prefixes never symlink top-level /home -> /Volumes/SystemRoot/home
+        // (breaks iOS InstallCoordination: IXErrorDomain code=2) nor the top-level directory holding the simulator
+        // data, state, runtime, or prefix (e.g. /data -> /Volumes/SystemRoot/data triggers darling-xnu's
+        // vch_top_linked(), stripping /Volumes/SystemRoot from vchroot_fdpath/vchroot_unexpand and sending lsd into an
+        // unbounded resolution loop before Home; #630). Keep those top-level directories as real directories and link
+        // only their non-hidden child directories (skipping dotfiles, caches, and prefix recursion loops).
         pre += &self.root_links();
         // mksimdevice seeds Apple's SampleContent into <device>/data/Media, while assetsd and Photos read
         // /var/mobile/Media inside Darling: linked when missing, empty, or a link (an older prefix's library is kept)
@@ -1212,8 +1215,12 @@ impl Boot {
 
     fn root_links(&self) -> String {
         let host_home = Some(self.cfg.var("HOME")).filter(|h| !h.is_empty()).map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(PathBuf::from));
-        let prefix_in_view = PathBuf::from(format!("{DV}{}", resolve_path(&self.d.prefix).display()));
-        root_links_cmd(DV, "", host_home.as_deref(), Some(&prefix_in_view))
+        let prefix = proc::realpath(&self.d.prefix);
+        let prefix_in_view = PathBuf::from(format!("{DV}{}", prefix.display()));
+        let paths = [self.d.root.as_path(), self.d.dev.as_path(), self.d.st.as_path(), self.runtime.as_path(), self.d.prefix.as_path()];
+        let real_tops = collect_real_tops(&paths);
+        let real_refs: Vec<&str> = real_tops.iter().map(String::as_str).collect();
+        root_links_cmd(DV, "", host_home.as_deref(), Some(&prefix_in_view), &real_refs)
     }
 
     /// The container, in the scope (container::scope), at the highest OOM score (inherited by darlingserver and every
@@ -1422,22 +1429,6 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Resolves symlinks along existing ancestors of `p` even when `p` itself does not exist yet.
-fn resolve_path(p: &Path) -> PathBuf {
-    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-    let mut tail = Vec::new();
-    let mut cur = abs.as_path();
-    loop {
-        if let Ok(real) = std::fs::canonicalize(cur) {
-            return tail.into_iter().rev().fold(real, |acc, c| acc.join(c));
-        }
-        let Some(name) = cur.file_name() else { return abs };
-        tail.push(name.to_os_string());
-        let Some(parent) = cur.parent() else { return abs };
-        cur = parent;
-    }
-}
-
 /// Returns `"/home/<user>"` (or multi-component subpath under `/home`) when host `HOME` lives under `/home/`.
 fn home_under_root(home: Option<&Path>) -> Option<String> {
     let home = home?;
@@ -1464,21 +1455,134 @@ fn home_under_root(home: Option<&Path>) -> Option<String> {
     (count > 0).then_some(rel)
 }
 
+/// Returns the top-level directory name (e.g. `"data"` for `/data/x86sim`) when `path` sits under a non-system
+/// host root that `root_links_cmd` would otherwise symlink straight to `/Volumes/SystemRoot/<top>`.
+/// `/home` is handled separately; Darling and common POSIX system roots are never touched.
+fn real_top_dir(path: &Path) -> Option<String> {
+    let mut parts = path.components();
+    if parts.next()? != std::path::Component::RootDir {
+        return None;
+    }
+    let std::path::Component::Normal(top) = parts.next()? else {
+        return None;
+    };
+    let top = top.to_str()?;
+    if top.is_empty() || top.starts_with('.') {
+        return None;
+    }
+    if matches!(
+        top,
+        "home" | "root" | "boot" | "snap" | "nix" | "tmp" | "var" | "etc" | "usr" | "bin" | "sbin"
+            | "lib" | "lib32" | "lib64" | "libx32" | "private" | "proc" | "sys" | "dev" | "run"
+            | "Volumes" | "System" | "Library" | "Users" | "Applications" | "cores"
+    ) {
+        return None;
+    }
+    Some(top.to_string())
+}
+
+/// Collects deduplicated non-system top-level directory names from both the lexically normalized raw absolute path
+/// (catching symlinked roots like `/data -> /mnt/ssd/data` without being fooled by `..`) and `proc::realpath`
+/// (catching the resolved target root too).
+fn collect_real_tops(paths: &[&Path]) -> Vec<String> {
+    let mut tops = Vec::new();
+    for p in paths {
+        let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        let norm = abs.components().fold(PathBuf::from("/"), |mut out, c| {
+            match c {
+                std::path::Component::ParentDir => drop(out.pop()),
+                std::path::Component::Normal(x) => out.push(x),
+                _ => {}
+            }
+            out
+        });
+        for cand in [norm, proc::realpath(p)] {
+            if let Some(top) = real_top_dir(&cand) {
+                if !tops.contains(&top) {
+                    tops.push(top);
+                }
+            }
+        }
+    }
+    tops
+}
+
+/// Emits the shared POSIX shell block that keeps `$_r<rel>` as a real directory, heals stale symlinks to `$_v<rel>`
+/// or `/Volumes/SystemRoot<rel>`, and symlinks its non-hidden immediate child directories while skipping recursion
+/// loops involving `$_vr`, `$_pr` (including ancestors of `$_pr`), and `$_tr`.
+/// Caller must initialize `_v`, `_r`, `_vr`, and `_pr`.
+fn link_subdirs_cmd(rel: &str, clean_hidden_stale: bool, home_filter: bool) -> String {
+    let rel_q = sh_quote(rel);
+    let clean_hidden = if clean_hidden_stale {
+        "for _x in \"$_r$_sub\"/.*; do _xb=${_x##*/}; case \"$_xb\" in ''|.|..) continue ;; esac; \
+         if [ -L \"$_x\" ]; then _t=$(readlink \"$_x\" 2>/dev/null || true); \
+         case \"$_t\" in \"$_v\"|\"$_v/\"*|/Volumes/SystemRoot|/Volumes/SystemRoot/*) \
+         rm -f \"$_x\" || echo \"x86sim: could not remove stale $_x link\" >&2 ;; esac; fi; done; "
+    } else {
+        ""
+    };
+    let extra_guard = if home_filter {
+        "if [ -n \"$_tr\" ]; then \
+         case \"$_tr\" in \"$_dr\"|\"$_dr\"/*) continue ;; esac; \
+         case \"$_dr\" in \"$_tr/.cache\"|\"$_tr/.cache\"/*|\"$_tr/.local\"|\"$_tr/.local\"/*) continue ;; esac; \
+         fi; "
+    } else {
+        "if [ \"$_dr\" = \"$_tr\" ]; then continue; fi; "
+    };
+    format!(
+        "_sub={rel_q}; \
+         if [ -L \"$_r$_sub\" ]; then _t=$(readlink \"$_r$_sub\" 2>/dev/null || true); \
+         case \"$_t\" in \"$_v$_sub\"|\"$_v$_sub/\"*|\"/Volumes/SystemRoot$_sub\"|\"/Volumes/SystemRoot$_sub/\"*) \
+         rm -f \"$_r$_sub\" || echo \"x86sim: could not remove stale $_r$_sub link\" >&2 ;; esac; fi; \
+         if [ ! -e \"$_r$_sub\" ] && [ ! -L \"$_r$_sub\" ]; then \
+         mkdir -p \"$_r$_sub\" || echo \"x86sim: could not create $_r$_sub\" >&2; fi; \
+         if [ -d \"$_r$_sub\" ] && [ ! -L \"$_r$_sub\" ]; then \
+         {clean_hidden}\
+         if [ -d \"$_v$_sub\" ]; then \
+         _tr=$(cd -P -- \"$_v$_sub\" 2>/dev/null && pwd -P) || _tr=''; \
+         for _d in \"$_v$_sub\"/*; do _b=${{_d##*/}}; case \"$_b\" in ''|.|..|.*) continue ;; esac; \
+         if [ -L \"$_d\" ]; then _lt=$(readlink \"$_d\" 2>/dev/null || true); \
+         case \"$_lt\" in \"$_v\"|\"$_v/\"*|\"$_vr\"|\"$_vr/\"*) _dt=$_lt ;; /*) _dt=\"$_v$_lt\" ;; *) _dt=$_d ;; esac; \
+         else _dt=$_d; fi; \
+         [ -d \"$_dt\" ] || continue; \
+         _dr=$(cd -P -- \"$_dt\" 2>/dev/null && pwd -P) || continue; \
+         if [ \"$_dr\" = / ] || [ \"$_dr\" = \"$_vr\" ]; then continue; fi; \
+         {extra_guard}\
+         if [ -n \"$_pr\" ]; then \
+         case \"$_dr\" in \"$_pr\"|\"$_pr\"/*) continue ;; esac; \
+         case \"$_pr\" in \"$_dr\"/*) continue ;; esac; \
+         fi; \
+         _dst=\"$_r$_sub/$_b\"; \
+         if [ ! -e \"$_dst\" ] && [ ! -L \"$_dst\" ]; then \
+         ln -s \"$_d\" \"$_dst\" || echo \"x86sim: could not link $_dst to $_d\" >&2; fi; \
+         done; fi; fi; "
+    )
+}
+
 /// POSIX shell snippet run inside Darling (`write_cmdfile`) to:
-/// 1. Symlink missing non-`/home` top-level host directories in `view` into `root` (`""` for `/` inside container).
+/// 1. Symlink missing non-`/home` (and non-`real_tops`) top-level host directories in `view` into `root` (`""` for `/` inside container).
 /// 2. Keep `<root>/home` (and `<root>/home/<user>` when `host_home` is under `/home/`) as real directories, healing
-///    any stale legacy `<root>/home -> <view>/home` or `/Volumes/SystemRoot/home` symlink.
-/// 3. Symlink non-hidden immediate subdirectories of `<view>/home/<user>` into `<root>/home/<user>/<subdir>`,
-///    skipping dotfiles, caches, existing entries in `<root>/home/<user>`, and symlink/recursion loops involving
-///    `prefix_in_view`, `view`, or host `$HOME`.
-fn root_links_cmd(view: &str, root: &str, host_home: Option<&Path>, prefix_in_view: Option<&Path>) -> String {
+///    any stale legacy `<root>/home -> <view>/home` or `/Volumes/SystemRoot/home` symlink, and linking non-hidden
+///    immediate subdirectories of host `$HOME` (skipping dotfiles, caches, and loops).
+/// 3. Keep each directory in `real_tops` (top-level host directories containing simulator data, state, runtime, or
+///    prefix) as a real directory, healing any stale `<root>/<top> -> <view>/<top>` or `/Volumes/SystemRoot/<top>`
+///    symlink, and linking its non-hidden immediate subdirectories while skipping prefix recursion loops.
+fn root_links_cmd(view: &str, root: &str, host_home: Option<&Path>, prefix_in_view: Option<&Path>, real_tops: &[&str]) -> String {
     let view = if view == "/" { "/" } else { view.trim_end_matches('/') };
     let root = root.trim_end_matches('/');
     let vq = sh_quote(view);
     let rq = sh_quote(root);
+    let pq = sh_quote(&prefix_in_view.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
+    let mut skip_pat = String::from("''|.|..|.*|home");
+    for top in real_tops {
+        if !top.is_empty() {
+            skip_pat.push('|');
+            skip_pat.push_str(&sh_quote(top));
+        }
+    }
     let mut out = format!(
-        "_v={vq}; _r={rq}; \
-         for _d in \"$_v\"/*; do _b=${{_d##*/}}; case \"$_b\" in ''|.|..|.*|home) continue ;; esac; \
+        "_v={vq}; _r={rq}; _pq={pq}; \
+         for _d in \"$_v\"/*; do _b=${{_d##*/}}; case \"$_b\" in {skip_pat}) continue ;; esac; \
          if [ -d \"$_d\" ] && [ ! -e \"$_r/$_b\" ] && [ ! -L \"$_r/$_b\" ]; then \
          ln -s \"$_d\" \"$_r/$_b\" || echo \"x86sim: could not link $_r/$_b to $_d\" >&2; fi; done; \
          if [ -L \"$_r/home\" ]; then _t=$(readlink \"$_r/home\" 2>/dev/null || true); \
@@ -1487,50 +1591,24 @@ fn root_links_cmd(view: &str, root: &str, host_home: Option<&Path>, prefix_in_vi
          if [ ! -e \"$_r/home\" ] && [ ! -L \"$_r/home\" ]; then \
          mkdir -p \"$_r/home\" || echo \"x86sim: could not create $_r/home\" >&2; fi; "
     );
-    if let Some(rel_home) = home_under_root(host_home) {
-        let hq = sh_quote(&rel_home);
-        let pq = sh_quote(&prefix_in_view.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
-        out += &format!(
-            "_h={hq}; _pq={pq}; \
-             if [ -d \"$_r/home\" ] && [ ! -L \"$_r/home\" ]; then \
-             if [ -L \"$_r$_h\" ]; then _t=$(readlink \"$_r$_h\" 2>/dev/null || true); \
-             case \"$_t\" in \"$_v$_h\"|\"$_v$_h/\"*|\"/Volumes/SystemRoot$_h\"|\"/Volumes/SystemRoot$_h/\"*) \
-             rm -f \"$_r$_h\" || echo \"x86sim: could not remove stale $_r$_h link\" >&2 ;; esac; fi; \
-             if [ ! -e \"$_r$_h\" ] && [ ! -L \"$_r$_h\" ]; then \
-             mkdir -p \"$_r$_h\" || echo \"x86sim: could not create $_r$_h\" >&2; fi; \
-             if [ -d \"$_r$_h\" ] && [ ! -L \"$_r$_h\" ]; then \
-             for _x in \"$_r$_h\"/.*; do _xb=${{_x##*/}}; case \"$_xb\" in ''|.|..) continue ;; esac; \
-             if [ -L \"$_x\" ]; then _t=$(readlink \"$_x\" 2>/dev/null || true); \
-             case \"$_t\" in \"$_v\"|\"$_v/\"*|/Volumes/SystemRoot|/Volumes/SystemRoot/*) \
-             rm -f \"$_x\" || echo \"x86sim: could not remove stale $_x link\" >&2 ;; esac; fi; done; \
-             if [ -d \"$_v$_h\" ]; then \
-             _vr=$(cd -P -- \"$_v\" 2>/dev/null && pwd -P) || _vr=$_v; \
-             _hr=$(cd -P -- \"$_v$_h\" 2>/dev/null && pwd -P) || _hr=''; \
-             _pr=$_pq; \
-             if [ -n \"$_pr\" ]; then _p=$_pr; _pt=''; while [ -n \"$_p\" ]; do \
-             if [ -d \"$_p\" ] && _r2=$(cd -P -- \"$_p\" 2>/dev/null && pwd -P); then \
-             if [ \"$_r2\" = / ]; then _pr=\"/${{_pt#/}}\"; else _pr=\"$_r2$_pt\"; fi; break; fi; \
-             if [ \"$_p\" = / ]; then break; fi; _pt=\"/${{_p##*/}}$_pt\"; _p=${{_p%/*}}; [ -n \"$_p\" ] || _p=/; done; fi; \
-             for _d in \"$_v$_h\"/*; do _b=${{_d##*/}}; case \"$_b\" in ''|.|..|.*) continue ;; esac; \
-             if [ -L \"$_d\" ]; then _lt=$(readlink \"$_d\" 2>/dev/null || true); \
-             case \"$_lt\" in \"$_v\"|\"$_v/\"*|\"$_vr\"|\"$_vr/\"*) _dt=$_lt ;; /*) _dt=\"$_v$_lt\" ;; *) _dt=$_d ;; esac; \
-             else _dt=$_d; fi; \
-             [ -d \"$_dt\" ] || continue; \
-             _dr=$(cd -P -- \"$_dt\" 2>/dev/null && pwd -P) || continue; \
-             if [ \"$_dr\" = / ] || [ \"$_dr\" = \"$_vr\" ]; then continue; fi; \
-             if [ -n \"$_hr\" ]; then \
-             case \"$_hr\" in \"$_dr\"|\"$_dr\"/*) continue ;; esac; \
-             case \"$_dr\" in \"$_hr/.cache\"|\"$_hr/.cache\"/*|\"$_hr/.local\"|\"$_hr/.local\"/*) continue ;; esac; \
-             fi; \
-             if [ -n \"$_pr\" ]; then \
-             case \"$_dr\" in \"$_pr\"|\"$_pr\"/*) continue ;; esac; \
-             case \"$_pr\" in \"$_dr\"/*) continue ;; esac; \
-             fi; \
-             _dst=\"$_r$_h/$_b\"; \
-             if [ ! -e \"$_dst\" ] && [ ! -L \"$_dst\" ]; then \
-             ln -s \"$_d\" \"$_dst\" || echo \"x86sim: could not link $_dst to $_d\" >&2; fi; \
-             done; fi; fi; fi; "
-        );
+    let rel_home = home_under_root(host_home);
+    if rel_home.is_some() || !real_tops.is_empty() {
+        out += "_vr=$(cd -P -- \"$_v\" 2>/dev/null && pwd -P) || _vr=$_v; \
+                _pr=$_pq; \
+                if [ -n \"$_pr\" ]; then _p=$_pr; _pt=''; while [ -n \"$_p\" ]; do \
+                if [ -d \"$_p\" ] && _r2=$(cd -P -- \"$_p\" 2>/dev/null && pwd -P); then \
+                if [ \"$_r2\" = / ]; then _pr=\"/${_pt#/}\"; else _pr=\"$_r2$_pt\"; fi; break; fi; \
+                if [ \"$_p\" = / ]; then break; fi; _pt=\"/${_p##*/}$_pt\"; _p=${_p%/*}; [ -n \"$_p\" ] || _p=/; done; fi; ";
+    }
+    if let Some(rel_home) = rel_home {
+        out += "if [ -d \"$_r/home\" ] && [ ! -L \"$_r/home\" ]; then ";
+        out += &link_subdirs_cmd(&rel_home, true, true);
+        out += "fi; ";
+    }
+    for top in real_tops {
+        if !top.is_empty() {
+            out += &link_subdirs_cmd(&format!("/{top}"), false, false);
+        }
     }
     out
 }
@@ -1779,7 +1857,11 @@ mod tests {
     }
 
     fn run_root_links(view: &Path, guest: &Path, host_home: Option<&Path>, prefix_in_view: Option<&Path>) {
-        let script = root_links_cmd(&view.display().to_string(), &guest.display().to_string(), host_home, prefix_in_view);
+        run_root_links_with_tops(view, guest, host_home, prefix_in_view, &[]);
+    }
+
+    fn run_root_links_with_tops(view: &Path, guest: &Path, host_home: Option<&Path>, prefix_in_view: Option<&Path>, real_tops: &[&str]) {
+        let script = root_links_cmd(&view.display().to_string(), &guest.display().to_string(), host_home, prefix_in_view, real_tops);
         let st = Command::new("sh").args(["-e", "-c", &script]).status().unwrap();
         assert!(st.success(), "root_links_cmd failed: {st}");
     }
@@ -1901,6 +1983,97 @@ mod tests {
         std::os::unix::fs::symlink("/custom/home", guest.join("home")).unwrap();
         run_root_links(&view, &guest, Some(Path::new("/home/alice")), Some(&guest));
         assert_eq!(std::fs::read_link(guest.join("home")).unwrap(), Path::new("/custom/home"));
+
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn real_top_dir_parses_non_system_roots() {
+        assert_eq!(real_top_dir(Path::new("/data/work/x86sim")).as_deref(), Some("data"));
+        assert_eq!(real_top_dir(Path::new("/mnt/ssd/x86sim")).as_deref(), Some("mnt"));
+        assert_eq!(real_top_dir(Path::new("/my data/x86sim")).as_deref(), Some("my data"));
+        assert_eq!(real_top_dir(Path::new("/home/alice/.local/share/x86sim")), None);
+        assert_eq!(real_top_dir(Path::new("/root/x86sim")), None);
+        assert_eq!(real_top_dir(Path::new("/boot/x86sim")), None);
+        assert_eq!(real_top_dir(Path::new("/snap/x86sim")), None);
+        assert_eq!(real_top_dir(Path::new("/nix/x86sim")), None);
+        assert_eq!(real_top_dir(Path::new("/var/lib/x86sim")), None);
+        assert_eq!(real_top_dir(Path::new("/tmp/x86sim")), None);
+        assert_eq!(real_top_dir(Path::new("/")), None);
+        assert_eq!(real_top_dir(Path::new("relative/data")), None);
+    }
+
+    #[test]
+    fn collect_real_tops_keeps_raw_and_resolved_symlink_roots() {
+        let d = std::env::temp_dir().join(format!("x86sim-collect-tops-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let real_root = d.join("real");
+        std::fs::create_dir_all(&real_root).unwrap();
+        let link_root = d.join("link");
+        std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+        let tops = collect_real_tops(&[&link_root, Path::new("/data/a"), Path::new("/data/b"), Path::new("/root/x")]);
+        // Both link_root and real_root share /tmp here (excluded); verify deduped non-system root.
+        assert_eq!(tops, vec!["data".to_string()]);
+        // Also verify a synthetic non-resolved top-level path is kept alongside resolved ones, while `..` is collapsed.
+        let tops2 = collect_real_tops(&[
+            Path::new("/data/../home/alice/x86sim"),
+            Path::new("/mnt/ssd/x86sim"),
+            Path::new("/opt/cache/x86sim"),
+            Path::new("/home/alice/x"),
+        ]);
+        assert_eq!(tops2, vec!["mnt".to_string(), "opt".to_string()]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn root_links_cmd_keeps_data_top_level_real_and_heals_stale_link() {
+        let d = std::env::temp_dir().join(format!("x86sim-boot-data-top-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (view, guest) = (d.join("SystemRoot"), d.join("guest"));
+        std::fs::create_dir_all(view.join("data/work/x86sim-data")).unwrap();
+        std::fs::create_dir_all(view.join("data/projects")).unwrap();
+        std::fs::create_dir_all(view.join("data/.hidden")).unwrap();
+        std::fs::write(view.join("data/file.txt"), "").unwrap();
+        std::os::unix::fs::symlink(".", view.join("data/self_loop")).unwrap();
+        std::fs::create_dir_all(view.join("mnt/ext")).unwrap();
+        std::fs::create_dir_all(view.join("my data/sub")).unwrap();
+        std::fs::create_dir_all(view.join("odd)dir/sub")).unwrap();
+        std::fs::create_dir_all(view.join("srv")).unwrap();
+        std::fs::create_dir_all(&guest).unwrap();
+        // Stale symlink <prefix>/data -> <view>/data (causes vch_top_linked + lsd livelock, #630).
+        std::os::unix::fs::symlink(view.join("data"), guest.join("data")).unwrap();
+
+        let prefix = view.join("data/work/x86sim-prefix");
+        std::fs::create_dir_all(&prefix).unwrap();
+        run_root_links_with_tops(&view, &guest, Some(Path::new("/home/alice")), Some(&prefix), &["data", "mnt", "my data", "odd)dir"]);
+        run_root_links_with_tops(&view, &guest, Some(Path::new("/home/alice")), Some(&prefix), &["data", "mnt", "my data", "odd)dir"]);
+
+        assert!(guest.join("data").is_dir() && !guest.join("data").is_symlink());
+        assert!(guest.join("data/work").symlink_metadata().is_err(), "ancestor of prefix must be skipped to prevent recursion loop");
+        assert_eq!(std::fs::read_link(guest.join("data/projects")).unwrap(), view.join("data/projects"));
+        assert!(guest.join("data/.hidden").symlink_metadata().is_err());
+        assert!(guest.join("data/file.txt").symlink_metadata().is_err());
+        assert!(guest.join("data/self_loop").symlink_metadata().is_err());
+        assert!(guest.join("mnt").is_dir() && !guest.join("mnt").is_symlink());
+        assert_eq!(std::fs::read_link(guest.join("mnt/ext")).unwrap(), view.join("mnt/ext"));
+        assert!(guest.join("my data").is_dir() && !guest.join("my data").is_symlink());
+        assert_eq!(std::fs::read_link(guest.join("my data/sub")).unwrap(), view.join("my data/sub"));
+        assert!(guest.join("odd)dir").is_dir() && !guest.join("odd)dir").is_symlink());
+        assert_eq!(std::fs::read_link(guest.join("odd)dir/sub")).unwrap(), view.join("odd)dir/sub"));
+        assert_eq!(std::fs::read_link(guest.join("srv")).unwrap(), view.join("srv"));
+
+        // Direct prefix under /data is skipped (never linked inside itself), while custom links remain untouched.
+        std::fs::remove_dir_all(guest.join("data")).unwrap();
+        std::os::unix::fs::symlink("/Volumes/SystemRoot/data", guest.join("data")).unwrap();
+        std::fs::create_dir_all(view.join("data/direct-prefix")).unwrap();
+        run_root_links_with_tops(&view, &guest, Some(Path::new("/home/alice")), Some(&view.join("data/direct-prefix")), &["data"]);
+        assert!(guest.join("data").is_dir() && !guest.join("data").is_symlink());
+        assert!(guest.join("data/direct-prefix").symlink_metadata().is_err(), "prefix directory must not be linked into itself");
+
+        std::fs::remove_dir_all(guest.join("data")).unwrap();
+        std::os::unix::fs::symlink("/custom/data", guest.join("data")).unwrap();
+        run_root_links_with_tops(&view, &guest, Some(Path::new("/home/alice")), Some(&prefix), &["data"]);
+        assert_eq!(std::fs::read_link(guest.join("data")).unwrap(), Path::new("/custom/data"));
 
         std::fs::remove_dir_all(&d).unwrap();
     }
